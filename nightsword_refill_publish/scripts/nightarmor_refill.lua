@@ -1,70 +1,97 @@
-local FUEL_SOUND = "dontstarve/common/nightmareAddFuel"
-local FUEL_EVENT = "nightarmor_refill.playfuelsound"
+local Refill = require("nightsword_refill_common")
 
-local function PlayClientFuelSound(inst)
-    local parent = inst.entity:GetParent()
-    local container = parent ~= nil and (parent.replica.inventory or parent.replica.container) or nil
-    if container ~= nil and container:IsOpenedBy(ThePlayer) then
-        TheFocalPoint.SoundEmitter:PlaySound(FUEL_SOUND)
+local function ConfigureDurability(inst, armor, options)
+    local loading = false
+    local infinite = options.maximum_use == 999
+    local ignore_loss = false
+    local function FinishDamage(previous, ok, ...)
+        ignore_loss = previous
+        if not ok then
+            error((...), 0)
+        end
+        return ...
     end
-end
 
-local function PlayFuelSound(inst)
-    local owner = inst.components.inventoryitem.owner
-    if owner == nil then
-        inst.SoundEmitter:PlaySound(FUEL_SOUND)
-    elseif inst.components.equippable:IsEquipped() and owner.SoundEmitter ~= nil then
-        owner.SoundEmitter:PlaySound(FUEL_SOUND)
-    else
-        inst._refill_sound:push()
-        if not TheNet:IsDedicated() then
-            PlayClientFuelSound(inst)
+    local takedamage = armor.TakeDamage
+    armor.TakeDamage = function(self, ...)
+        if self.condition <= 0 then
+            return
+        end
+        if not infinite then
+            return takedamage(self, ...)
+        end
+        -- Keep native modifiers, sanity drain, events and any earlier TakeDamage hooks.
+        local previous = ignore_loss
+        ignore_loss = true
+        return FinishDamage(previous, pcall(takedamage, self, ...))
+    end
+
+    local setcondition = armor.SetCondition
+    armor.SetCondition = function(self, amount, ...)
+        if ignore_loss and amount <= self.condition then
+            return
+        end
+        if not options.wont_break then
+            return setcondition(self, amount, ...)
+        end
+        if self.condition <= 0 and amount <= 0 then
+            return
+        end
+        -- The native armorbroke event may equip a spare before SetCondition returns.
+        local owner = not loading and self.condition > 0 and amount <= 0 and Refill.EquippedOwner(inst) or nil
+        setcondition(self, amount, ...)
+        if owner ~= nil and inst:IsValid() and self.condition <= 0 then
+            Refill.Say(owner, options.language, "Night Armor durability exhausted.", "暗夜甲耐久度耗尽。")
         end
     end
-end
 
-local function Say(doer, language, en, zh)
-    if type(language) == "boolean" and doer ~= nil and doer.components.talker ~= nil then
-        doer.components.talker:Say(language and en or zh)
+    if not options.wont_break then
+        return
     end
-end
-
-local function ConfigureRetention(inst, armor)
     armor:SetKeepOnFinished(true)
-    local equippable = inst.components.equippable
-    local shadowlevel = inst.components.shadowlevel
     local saved_attributes
+
+    local canresist = armor.CanResist
+    armor.CanResist = function(self, ...)
+        if self.condition <= 0 then
+            return false
+        end
+        return canresist(self, ...)
+    end
 
     local function UpdateDurability()
         if armor.condition <= 0 then
             if saved_attributes == nil then
                 saved_attributes = {
                     absorption = armor.absorb_percent,
-                    dapperness = equippable ~= nil and equippable.dapperness or nil,
-                    shadowlevel = shadowlevel ~= nil and shadowlevel.level or nil,
+                    ontakedamage = armor.ontakedamage,
                 }
                 armor:SetAbsorption(0)
-                if equippable ~= nil then
-                    equippable.dapperness = 0
-                end
-                if shadowlevel ~= nil then
-                    shadowlevel:SetDefaultLevel(0)
-                end
+                armor.ontakedamage = nil
+                inst:AddTag("broken")
             end
+            Refill.DisableEquipment(inst, saved_attributes, loading)
         elseif saved_attributes ~= nil then
             armor:SetAbsorption(saved_attributes.absorption)
-            if equippable ~= nil then
-                equippable.dapperness = saved_attributes.dapperness
-            end
-            if shadowlevel ~= nil then
-                shadowlevel:SetDefaultLevel(saved_attributes.shadowlevel)
-            end
+            armor.ontakedamage = saved_attributes.ontakedamage
+            Refill.RestoreEquipment(inst, saved_attributes)
+            inst:RemoveTag("broken")
             saved_attributes = nil
         end
     end
 
+    local onload = armor.OnLoad
+    armor.OnLoad = function(self, data, ...)
+        loading = true
+        local ok, err = pcall(onload, self, data, ...)
+        loading = false
+        if not ok then
+            error(err, 0)
+        end
+    end
+
     inst:ListenForEvent("percentusedchange", UpdateDurability)
-    -- Armor OnLoad runs after prefab initialization, including old zero-condition saves.
+    -- Run after Inventory:OnLoad finishes so legacy equipped zero-condition saves unequip cleanly.
     inst:DoTaskInTime(0, UpdateDurability)
 end
 
@@ -90,13 +117,13 @@ local function ConfigureRepair(inst, armor, options)
 
     -- Native Repair checks material and consumes one fuel before this callback.
     repairable.onrepaired = function(item, doer)
-        armor:Repair(armor.maxcondition * options.refill_rate)
-        PlayFuelSound(item)
+        armor:Repair(Refill.CalcRepairAmount(armor.maxcondition, armor.condition, options.refill_rate))
+        Refill.PlayFuelSound(item)
         if not armor:IsDamaged() then
-            Say(doer, options.language, "Night Armor fully repaired.", "暗夜甲完全修复。")
+            Refill.Say(doer, options.language, "Night Armor fully repaired.", "暗夜甲完全修复。")
         else
             local percent = string.format("%g", options.refill_rate * 100)
-            Say(doer, options.language,
+            Refill.Say(doer, options.language,
                 "Night Armor durability restored: "..percent.."%.",
                 "暗夜甲耐久度恢复："..percent.."%。")
         end
@@ -104,17 +131,7 @@ local function ConfigureRepair(inst, armor, options)
 end
 
 return function(inst, options)
-    if options.refill_rate > 0 then
-        inst:AddTag("repairshortaction")
-        if inst.SoundEmitter == nil then
-            inst.entity:AddSoundEmitter()
-        end
-        inst._refill_sound = net_event(inst.GUID, FUEL_EVENT)
-        if not TheWorld.ismastersim then
-            inst:DoTaskInTime(0, inst.ListenForEvent, FUEL_EVENT, PlayClientFuelSound)
-        end
-    end
-
+    Refill.Setup(inst, options, "nightarmor_refill.playfuelsound")
     if not TheWorld.ismastersim then
         return
     end
@@ -124,16 +141,14 @@ return function(inst, options)
         return
     end
 
-    if options.maximum_use == 999 then
-        armor.conditionlossmultipliers:SetModifier("nightarmor_refill", 0)
-    elseif options.maximum_use ~= 1 then
+    if options.maximum_use ~= 999 and options.maximum_use ~= 1 then
         local percent = armor:GetPercent()
         armor.maxcondition = armor.maxcondition * options.maximum_use
         armor:SetPercent(percent)
     end
 
-    if options.wont_break then
-        ConfigureRetention(inst, armor)
+    if options.wont_break or options.maximum_use == 999 then
+        ConfigureDurability(inst, armor, options)
     end
     if options.refill_rate > 0 then
         ConfigureRepair(inst, armor, options)

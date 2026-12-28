@@ -1,85 +1,62 @@
-local FUEL_SOUND = "dontstarve/common/nightmareAddFuel"
-local FUEL_EVENT = "nightsword_refill.playfuelsound"
+local Refill = require("nightsword_refill_common")
 
--- Match orangeamulet: inventory sounds are heard by players viewing the container.
-local function PlayClientFuelSound(inst)
-    local parent = inst.entity:GetParent()
-    local container = parent ~= nil and (parent.replica.inventory or parent.replica.container) or nil
-    if container ~= nil and container:IsOpenedBy(ThePlayer) then
-        TheFocalPoint.SoundEmitter:PlaySound(FUEL_SOUND)
-    end
-end
-
-local function PlayFuelSound(inst)
-    local owner = inst.components.inventoryitem.owner
-    if owner == nil then
-        inst.SoundEmitter:PlaySound(FUEL_SOUND)
-    elseif inst.components.equippable:IsEquipped() and owner.SoundEmitter ~= nil then
-        owner.SoundEmitter:PlaySound(FUEL_SOUND)
-    else
-        inst._refill_sound:push()
-        if not TheNet:IsDedicated() then
-            PlayClientFuelSound(inst)
-        end
-    end
-end
-
-local function Say(doer, language, en, zh)
-    if type(language) == "boolean" and doer ~= nil and doer.components.talker ~= nil then
-        doer.components.talker:Say(language and en or zh)
-    end
-end
-
-local function ConfigureRetention(inst, options)
+local function ConfigureRetention(inst, finiteuses, options)
+    -- Disable the prefab's removal callback. The event still runs if a later mod
+    -- installs its own onfinished handler, and before the equipment slot changes.
+    finiteuses:SetOnFinished(nil)
     local saved_attributes
+    local loading = false
 
     local function UpdateDurability()
         local weapon = inst.components.weapon
-        local equippable = inst.components.equippable
-        if inst.components.finiteuses:GetUses() <= 0 then
+        if finiteuses:GetUses() <= 0 then
+            local owner
             if saved_attributes == nil then
-                saved_attributes = {
-                    damage = weapon ~= nil and weapon.damage or nil,
-                    dapperness = equippable ~= nil and equippable.dapperness or nil,
-                }
+                if not loading then
+                    owner = Refill.EquippedOwner(inst)
+                end
+                saved_attributes = { damage = weapon ~= nil and weapon.damage or nil }
                 if weapon ~= nil then
                     weapon:SetDamage(0)
                 end
-                if equippable ~= nil then
-                    equippable.dapperness = 0
+                inst:AddTag("broken")
+            end
+            Refill.DisableEquipment(inst, saved_attributes, loading)
+            if owner ~= nil and inst:IsValid() and saved_attributes ~= nil then
+                Refill.Say(owner, options.language, "Night Sword durability exhausted.", "暗夜剑耐久度耗尽。")
+                if inst.components.equippable == nil and not owner:HasTag("busy") then
+                    owner:PushEvent("toolbroke", { tool = inst })
                 end
             end
         elseif saved_attributes ~= nil then
-            if weapon ~= nil then
+            if weapon ~= nil and saved_attributes.damage ~= nil then
                 weapon:SetDamage(saved_attributes.damage)
             end
-            if equippable ~= nil then
-                equippable.dapperness = saved_attributes.dapperness
-            end
+            Refill.RestoreEquipment(inst, saved_attributes)
+            inst:RemoveTag("broken")
             saved_attributes = nil
         end
     end
 
-    inst.components.finiteuses:SetOnFinished(function()
-        UpdateDurability()
-        local owner = inst.components.inventoryitem.owner
-        if owner ~= nil and inst.components.equippable:IsEquipped() then
-            Say(owner, options.language, "Night Sword durability exhausted.", "暗夜剑耐久度耗尽。")
-            if not owner:HasTag("busy") then
-                owner:PushEvent("toolbroke", { tool = inst })
-            end
+    local onload = finiteuses.OnLoad
+    finiteuses.OnLoad = function(self, data, ...)
+        loading = true
+        local ok, err = pcall(onload, self, data, ...)
+        loading = false
+        if not ok then
+            error(err, 0)
         end
-    end)
+    end
 
     inst:ListenForEvent("percentusedchange", UpdateDurability)
-    -- Component OnLoad runs after prefab initialization, including old zero-use saves.
+    -- Run after Inventory:OnLoad finishes so legacy equipped zero-use saves unequip cleanly.
     inst:DoTaskInTime(0, UpdateDurability)
 
     local hauntable = inst.components.hauntable
     if hauntable ~= nil and hauntable.onhaunt ~= nil then
         local onhaunt = hauntable.onhaunt
         hauntable:SetOnHauntFn(function(item, haunter)
-            if item.components.finiteuses:GetUses() <= 0 then
+            if finiteuses:GetUses() <= 0 then
                 return false
             end
             return onhaunt(item, haunter)
@@ -87,8 +64,7 @@ local function ConfigureRetention(inst, options)
     end
 end
 
-local function ConfigureRepair(inst, options)
-    local finiteuses = inst.components.finiteuses
+local function ConfigureRepair(inst, finiteuses, options)
     if inst.components.repairable == nil then
         inst:AddComponent("repairable")
     end
@@ -101,19 +77,38 @@ local function ConfigureRepair(inst, options)
     repairable:SetFiniteUsesRepairable(finiteuses:GetUses() < finiteuses.total)
 
     -- Native Repair handles validation, clamping, stack consumption and callbacks.
-    -- Adapt only this sword's repair amount; nightmarefuel and other items stay vanilla.
-    local repair = finiteuses.Repair
-    finiteuses.Repair = function(self)
-        return repair(self, self.total * options.refill_rate)
+    -- Replace the repair amount only during nightmare fuel repairable:Repair calls
+    -- so direct finiteuses:Repair(val) calls preserve their explicit argument.
+    local repairing_with_fuel = false
+    local repair_uses = finiteuses.Repair
+    finiteuses.Repair = function(self, repairvalue, ...)
+        if repairing_with_fuel then
+            -- Consume once, before synchronous percentusedchange and onrepaired bonuses.
+            repairing_with_fuel = false
+            repairvalue = Refill.CalcRepairAmount(self.total, self:GetUses(), options.refill_rate)
+        end
+        return repair_uses(self, repairvalue, ...)
+    end
+
+    local repair_component = repairable.Repair
+    repairable.Repair = function(self, doer, repair_item, ...)
+        local previous = repairing_with_fuel
+        repairing_with_fuel = repair_item ~= nil and repair_item.prefab == "nightmarefuel"
+        local ok, result, reason = pcall(repair_component, self, doer, repair_item, ...)
+        repairing_with_fuel = previous
+        if not ok then
+            error(result, 0)
+        end
+        return result, reason
     end
 
     repairable.onrepaired = function(item, doer)
-        PlayFuelSound(item)
+        Refill.PlayFuelSound(item)
         if finiteuses:GetPercent() >= 1 then
-            Say(doer, options.language, "Night Sword fully repaired.", "暗夜剑完全修复。")
+            Refill.Say(doer, options.language, "Night Sword fully repaired.", "暗夜剑完全修复。")
         else
             local percent = string.format("%g", options.refill_rate * 100)
-            Say(doer, options.language,
+            Refill.Say(doer, options.language,
                 "Night Sword durability restored: "..percent.."%.",
                 "暗夜剑耐久度恢复："..percent.."%。")
         end
@@ -121,18 +116,7 @@ local function ConfigureRepair(inst, options)
 end
 
 return function(inst, options)
-    if options.refill_rate > 0 then
-        -- Both peers need the short-action tag and matching sound net variable.
-        inst:AddTag("repairshortaction")
-        if inst.SoundEmitter == nil then
-            inst.entity:AddSoundEmitter()
-        end
-        inst._refill_sound = net_event(inst.GUID, FUEL_EVENT)
-        if not TheWorld.ismastersim then
-            inst:DoTaskInTime(0, inst.ListenForEvent, FUEL_EVENT, PlayClientFuelSound)
-        end
-    end
-
+    Refill.Setup(inst, options, "nightsword_refill.playfuelsound")
     if not TheWorld.ismastersim then
         return
     end
@@ -151,9 +135,9 @@ return function(inst, options)
     end
 
     if options.wont_break then
-        ConfigureRetention(inst, options)
+        ConfigureRetention(inst, finiteuses, options)
     end
     if options.refill_rate > 0 then
-        ConfigureRepair(inst, options)
+        ConfigureRepair(inst, finiteuses, options)
     end
 end

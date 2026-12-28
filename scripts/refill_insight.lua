@@ -1,3 +1,14 @@
+local Refill = require("nightsword_refill_common")
+
+local function FormatNumber(value)
+    local rounded = math.floor(value * 100 + 0.5) / 100
+    if rounded == 0 then
+        return "0"
+    end
+    local text = string.format("%.2f", rounded)
+    return (text:gsub("(%..-)0+$", "%1"):gsub("%.$", ""))
+end
+
 -- Insight's vanilla repairable descriptor reads the fuel's fixed repair value.
 -- Adjust only our equipment's description through its optional public API.
 return function(insight, modname, options)
@@ -42,11 +53,11 @@ return function(insight, modname, options)
         if strings == nil or strings.held_repair == nil then
             return
         end
-        local amount = math.min(maximum * rate, maximum - current)
+        local amount = Refill.CalcRepairAmount(maximum, current, rate)
         descriptions[1] = {
             priority = 0,
             description = string.format(strings.held_repair, fuel.prefab,
-                string.format("%g", amount), string.format("%g", amount / maximum * 100)),
+                FormatNumber(amount), FormatNumber(amount / maximum * 100)),
         }
     end)
     return true

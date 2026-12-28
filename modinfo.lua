@@ -11,7 +11,7 @@ description =
   暗夜剑和暗夜甲在耐久度耗尽时可以被保留。
 ]]
 author = "Lingxiao00294"
-version = "1.4.1"
+version = "1.4.3"
 
 forumthread = ""
 api_version = 10
