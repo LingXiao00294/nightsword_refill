@@ -6,14 +6,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$fixturePath = Join-Path ([IO.Path]::GetTempPath()) ('nightsword-tests-' + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $fixturePath | Out-Null
-$archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $GameScripts).Path)
+$resolvedScripts = (Resolve-Path -LiteralPath $GameScripts).Path
+$resolvedInsight = if ($InsightScripts) { (Resolve-Path -LiteralPath $InsightScripts).Path } else { $null }
+$fixturePath = $null
+$archive = [IO.Compression.ZipFile]::OpenRead($resolvedScripts)
 try {
+    $fixturePath = Join-Path ([IO.Path]::GetTempPath()) ('nightsword-tests-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $fixturePath | Out-Null
     # Read the installed game's implementation; no game files are modified or bundled.
     foreach ($name in @('class.lua', 'util/sourcemodifierlist.lua', 'components/armor.lua',
-        'components/finiteuses.lua', 'components/repairable.lua', 'components/repairer.lua',
-        'components/weapon.lua', 'actions.lua', 'componentactions.lua')) {
+        'components/equippable.lua', 'components/finiteuses.lua', 'components/inventory.lua',
+        'components/repairable.lua', 'components/repairer.lua', 'components/shadowlevel.lua',
+        'components/weapon.lua', 'prefabs/player_common.lua', 'actions.lua', 'componentactions.lua')) {
         $entry = $archive.GetEntry('scripts/' + $name)
         if ($null -eq $entry) { throw "Missing game script: $name" }
         $destination = Join-Path $fixturePath $name
@@ -23,8 +27,8 @@ try {
     Push-Location (Split-Path $PSScriptRoot)
     try {
         $testArgs = @('tests/nightsword_spec.lua', $fixturePath)
-        if ($InsightScripts) {
-            $testArgs += (Resolve-Path -LiteralPath $InsightScripts).Path
+        if ($null -ne $resolvedInsight) {
+            $testArgs += $resolvedInsight
         }
         & $Lua @testArgs
         if ($LASTEXITCODE -ne 0) { throw "Lua tests failed with exit code $LASTEXITCODE" }
@@ -33,11 +37,13 @@ try {
     }
 } finally {
     $archive.Dispose()
-    # Delete only this run's freshly created fixture directory under the system temp path.
-    $resolvedFixture = [IO.Path]::GetFullPath($fixturePath)
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    if (-not $resolvedFixture.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to clean path outside temp: $resolvedFixture"
+    if ($null -ne $fixturePath -and (Test-Path -LiteralPath $fixturePath)) {
+        # Delete only this run's freshly created fixture directory under the system temp path.
+        $resolvedFixture = [IO.Path]::GetFullPath($fixturePath)
+        $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        if (-not $resolvedFixture.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to clean path outside temp: $resolvedFixture"
+        }
+        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
     }
-    Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
 }

@@ -7,7 +7,7 @@
 1. 拿起噩梦燃料，右键需要修复的暗夜剑或暗夜甲，操作与原版橙色护符（懒人护符 / Lazy Forager）相同。
 2. 使用原版“修复”动作及短动作动画；背包、装备栏和地面物品沿用原版的目标判定。
 3. 每次消耗一份噩梦燃料，默认恢复最大耐久的 20%，最多恢复到 100%。满耐久时不提供修复动作，也不会消耗燃料。
-4. 默认保留耐久耗尽的装备。暗夜剑此时武器伤害和装备理智消耗为零；暗夜甲此时不再吸收伤害，也不再产生装备理智效果和暗影等级。补充耐久后恢复耗尽前的属性。
+4. 默认保留耐久耗尽的装备，并与原版破损装备保持一致：耗尽至 0% 时自动卸下回背包（背包满时掉落脚下），临时禁用穿戴并显示破损状态，同时禁用暗夜剑的伤害、理智效果与暗影等级，以及暗夜甲的护甲吸收、受击理智消耗、理智效果与暗影等级。补充耐久后自动恢复可穿戴状态及耗尽前的属性。
 
 本模组只修改暗夜剑和暗夜甲，不扩展到其他暗夜装备。需要服务端和所有客户端安装。
 
@@ -23,19 +23,20 @@
 
 默认不显示角色的修复和耐久耗尽台词，修复音效仍正常播放。选择中文或 English 可启用对应语言的播报。已有存档若保存了中文或 English 配置，会继续使用原有选择；需手动改为“不播报”。
 
-剑和甲的充能比例独立设置，最大耐久倍率和耗尽保留选项仍共用。旧版 `refill_rate` 配置继续用于暗夜剑：10%、20%、50% 保留，已移除的 30% 和禁用充能回退为默认 20%；暗夜甲新增 `armor_refill_rate` 配置，默认 20%。33.3% 按 0.333 计算，100% 档消耗一份燃料即可修至满耐久。
+剑和甲的充能比例独立设置，最大耐久倍率和耗尽保留选项仍共用。旧版 `refill_rate` 配置继续用于暗夜剑：10%、20%、50% 保留，已移除的 30% 和禁用充能回退为默认 20%；暗夜甲新增 `armor_refill_rate` 配置，默认 20%。33.3% 按 `1/3` 计算，从 0% 起消耗 3 份燃料即可修至满耐久；100% 档消耗一份燃料即可修至满耐久。
 
-安装 Insight（显示详细信息）时，手持噩梦燃料查看暗夜剑或暗夜甲，修复提示会按当前充能比例和装备最大耐久计算。接近满耐久时显示实际还能恢复的量；满耐久或材料不符时不显示修复量。“不播报”只控制角色台词，详情提示使用 Insight 的语言设置。
+安装 Insight（显示详细信息）时，手持噩梦燃料查看暗夜剑或暗夜甲，修复提示会按当前充能比例和装备最大耐久计算，并四舍五入至最多两位小数。接近满耐久时显示实际还能恢复的量；满耐久或材料不符时不显示修复量。“不播报”只控制角色台词，详情提示使用 Insight 的语言设置。
 
-充能比例按各自配置后的最大耐久计算，例如暗夜剑 200 次耐久、20% 充能时，每份恢复 40 次；暗夜甲原版 525 点耐久、25% 充能时，每份恢复 131.25 点。无限耐久下，暗夜剑使用原版“不消耗战斗耐久”设置，暗夜甲使用自身的零损耗倍率；旧存档中受损的装备仍可修复。
+充能比例按各自配置后的最大耐久计算，例如暗夜剑 200 次耐久、20% 充能时，每份恢复 40 次；暗夜甲原版 525 点耐久、25% 充能时，每份恢复 131.25 点。无限耐久下，暗夜剑使用原版“不消耗战斗耐久”设置，暗夜甲跳过战斗耐久扣除但保留原版受击扣理智机制；旧存档中受损的装备仍可修复。
 
 ## 实现与存档
 
 - 采用原版橙色护符的 `repairable`、`MATERIALS.NIGHTMARE`、`repairshortaction` 和 `ACTIONS.REPAIR` 流程。噩梦燃料本身已有 `repairer` 组件，无需添加交易组件或修改燃料。
-- 暗夜剑保留原版 `finiteuses` 作为唯一耐久数据源，只在剑实例上适配每次修复的耐久量。
+- 暗夜剑保留原版 `finiteuses` 作为唯一耐久数据源，仅在通过 `repairable:Repair` 使用噩梦燃料修复时适配恢复量，直接调用 `finiteuses:Repair(val)` 时保留原参数。
 - 暗夜甲保留原版 `armor.condition` 作为耐久数据源。原版 `repairable` 不直接处理护甲耐久，因此用 `justrunonrepaired` 在原版材料校验和单份燃料消耗后调用护甲修复；满耐久时移除修复动作并拒绝消耗。
 - 保留原版 `usesdepleted` 标签和 `SetUses` 行为；不修改全局组件方法或 `TUNING`，不注册额外动作，不使用定时燃烧机制。
-- 耗尽后保存并恢复暗夜剑的实际武器伤害与理智属性，以及暗夜甲的实际吸收率、理智属性和暗影等级。仍有正数耐久时保留装备效果。
+- 耗尽保留时对齐原版虚空/亮茄破损装备：自动卸下至背包（满则掉落）并临时移除 `equippable`（防止继续穿戴、误触发自动换装或与其他护甲同穿时反复触发 `armorbroke`），同时保存并恢复暗夜剑的实际武器伤害与暗影等级、暗夜甲的实际吸收率、受击回调与暗影等级，并标记原版破损界面与名称前缀。旧存档中以穿戴状态保存的 0 耐久装备会在读档后安全卸下。
+- 开启中文或 English 播报时，暗夜剑和暗夜甲在穿戴状态下耗尽耐久都会触发一次耗尽台词，读档或重复设为 0 耐久不会误播报。
 - 音效按原版护符区分地面、装备及容器，并通过网络事件通知查看容器的客户端。
 - Insight 适配使用其公开的描述后处理接口，仅修正这两种装备的修复提示；噩梦燃料的原版修复值保持不变，橙色护符等其他装备不受影响。未安装 Insight 时无需额外依赖。
 - 继续读取原有 `finiteuses` 和 `armor` 存档，包括零耐久装备，无需转换存档。修改耐久倍率后，已有受损装备沿用原版保存的剩余耐久值。
@@ -70,7 +71,7 @@
 
 ## English
 
-Night Sword and Night Armor can also be repaired with Nightmare Fuel using the same native repair interaction as the Lazy Forager. Each fuel restores an independently configurable percentage of each item's maximum durability: 10%, 20%, 25%, 33.3%, 50%, or 100% (both default to 20%). The 33.3% rate uses 0.333; 100% fully repairs the item with one fuel. Legacy refill settings apply to Night Sword; removed 30% and disabled settings fall back to 20%, and Night Armor defaults to 20%. A fully repaired Night Sword or Night Armor does not consume fuel. Optional retention keeps exhausted equipment inert until it is repaired. Durability multipliers and infinite combat durability remain configurable. Character announcements are disabled by default; Chinese and English remain selectable, and repair sounds still play. With Insight, repair tooltips reflect each item's refill setting and remaining durability. All clients require the mod.
+Night Sword and Night Armor can also be repaired with Nightmare Fuel using the same native repair interaction as the Lazy Forager. Each fuel restores an independently configurable percentage of each item's maximum durability: 10%, 20%, 25%, 33.3%, 50%, or 100% (both default to 20%). The 33.3% rate uses exact 1/3 so 3 Nightmare Fuel fully repair an item from 0%; 100% fully repairs the item with one fuel. Legacy refill settings apply to Night Sword; removed 30% and disabled settings fall back to 20%, and Night Armor defaults to 20%. A fully repaired Night Sword or Night Armor does not consume fuel. Optional retention keeps exhausted equipment unequipped and unwearable with native broken-item UI until it is repaired. Durability multipliers and infinite combat durability (preserving Night Armor's on-hit sanity drain) remain configurable. Character announcements are disabled by default; Chinese and English remain selectable, and repair sounds still play. With Insight, repair tooltips are rounded cleanly and reflect each item's refill setting and remaining durability. All clients require the mod.
 
 ## 版本历史
 

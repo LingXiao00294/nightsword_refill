@@ -1,3 +1,30 @@
+local FULL_EPSILON = 1e-6
+
+local function RefillFraction(rate)
+    return rate == 0.333 and (1 / 3) or rate
+end
+
+local function CalcRepairAmount(maximum, current, rate)
+    local remaining = maximum - current
+    if remaining <= 0 then
+        return 0
+    end
+    local amount = maximum * RefillFraction(rate)
+    if amount >= remaining - maximum * FULL_EPSILON then
+        return remaining
+    end
+    return amount
+end
+
+local function FormatNumber(value)
+    local rounded = math.floor(value * 100 + 0.5) / 100
+    if rounded == 0 then
+        return "0"
+    end
+    local text = string.format("%.2f", rounded)
+    return (text:gsub("(%..-)0+$", "%1"):gsub("%.$", ""))
+end
+
 -- Insight's vanilla repairable descriptor reads the fuel's fixed repair value.
 -- Adjust only our equipment's description through its optional public API.
 return function(insight, modname, options)
@@ -42,11 +69,11 @@ return function(insight, modname, options)
         if strings == nil or strings.held_repair == nil then
             return
         end
-        local amount = math.min(maximum * rate, maximum - current)
+        local amount = CalcRepairAmount(maximum, current, rate)
         descriptions[1] = {
             priority = 0,
             description = string.format(strings.held_repair, fuel.prefab,
-                string.format("%g", amount), string.format("%g", amount / maximum * 100)),
+                FormatNumber(amount), FormatNumber(amount / maximum * 100)),
         }
     end)
     return true

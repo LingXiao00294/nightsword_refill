@@ -1,5 +1,22 @@
 local FUEL_SOUND = "dontstarve/common/nightmareAddFuel"
 local FUEL_EVENT = "nightsword_refill.playfuelsound"
+local FULL_EPSILON = 1e-6
+
+local function RefillFraction(rate)
+    return rate == 0.333 and (1 / 3) or rate
+end
+
+local function CalcRepairAmount(maximum, current, rate)
+    local remaining = maximum - current
+    if remaining <= 0 then
+        return 0
+    end
+    local amount = maximum * RefillFraction(rate)
+    if amount >= remaining - maximum * FULL_EPSILON then
+        return remaining
+    end
+    return amount
+end
 
 -- Match orangeamulet: inventory sounds are heard by players viewing the container.
 local function PlayClientFuelSound(inst)
@@ -11,10 +28,14 @@ local function PlayClientFuelSound(inst)
 end
 
 local function PlayFuelSound(inst)
-    local owner = inst.components.inventoryitem.owner
+    local inventoryitem = inst.components.inventoryitem
+    local owner = inventoryitem ~= nil and inventoryitem.owner or nil
+    local equippable = inst.components.equippable
     if owner == nil then
-        inst.SoundEmitter:PlaySound(FUEL_SOUND)
-    elseif inst.components.equippable:IsEquipped() and owner.SoundEmitter ~= nil then
+        if inst.SoundEmitter ~= nil then
+            inst.SoundEmitter:PlaySound(FUEL_SOUND)
+        end
+    elseif equippable ~= nil and equippable:IsEquipped() and owner.SoundEmitter ~= nil then
         owner.SoundEmitter:PlaySound(FUEL_SOUND)
     else
         inst._refill_sound:push()
@@ -30,49 +51,130 @@ local function Say(doer, language, en, zh)
     end
 end
 
-local function ConfigureRetention(inst, options)
+local function UnequipToInventory(inst)
+    local equippable = inst.components.equippable
+    local inventoryitem = inst.components.inventoryitem
+    if equippable ~= nil and equippable:IsEquipped() and inventoryitem ~= nil then
+        local owner = inventoryitem.owner
+        if owner ~= nil and owner.components.inventory ~= nil then
+            local item = owner.components.inventory:Unequip(equippable.equipslot)
+            if item ~= nil then
+                owner.components.inventory:GiveItem(item, nil, owner:GetPosition())
+            end
+        end
+    end
+end
+
+local function SaveEquippable(equippable)
+    local saved = {}
+    for k, v in pairs(equippable) do
+        if k ~= "inst" and k ~= "_" and k ~= "isequipped" then
+            saved[k] = v
+        end
+    end
+    local props = rawget(equippable, "_")
+    if type(props) == "table" then
+        for k, entry in pairs(props) do
+            saved[k] = entry[1]
+        end
+    end
+    return saved
+end
+
+local function RestoreEquippable(inst, saved)
+    if saved == nil or inst.components.equippable ~= nil then
+        return
+    end
+    local equippable = inst:AddComponent("equippable")
+    for k, v in pairs(saved) do
+        if k ~= "preventunequipping" then
+            equippable[k] = v
+        end
+    end
+    if saved.preventunequipping then
+        equippable:SetPreventUnequipping(true)
+    end
+end
+
+local function ConfigureRetention(inst, finiteuses, options)
+    local shadowlevel = inst.components.shadowlevel
     local saved_attributes
+    local loading = false
 
     local function UpdateDurability()
         local weapon = inst.components.weapon
-        local equippable = inst.components.equippable
-        if inst.components.finiteuses:GetUses() <= 0 then
+        if finiteuses:GetUses() <= 0 then
             if saved_attributes == nil then
                 saved_attributes = {
                     damage = weapon ~= nil and weapon.damage or nil,
-                    dapperness = equippable ~= nil and equippable.dapperness or nil,
+                    shadowlevel = shadowlevel ~= nil and shadowlevel.level or nil,
                 }
                 if weapon ~= nil then
                     weapon:SetDamage(0)
                 end
-                if equippable ~= nil then
-                    equippable.dapperness = 0
+                if shadowlevel ~= nil then
+                    shadowlevel:SetDefaultLevel(0)
+                end
+                inst:AddTag("broken")
+            end
+            if not loading and inst.components.equippable ~= nil then
+                UnequipToInventory(inst)
+                if inst.components.equippable ~= nil then
+                    saved_attributes.equippable = SaveEquippable(inst.components.equippable)
+                    inst:RemoveComponent("equippable")
                 end
             end
         elseif saved_attributes ~= nil then
-            if weapon ~= nil then
+            if weapon ~= nil and saved_attributes.damage ~= nil then
                 weapon:SetDamage(saved_attributes.damage)
             end
-            if equippable ~= nil then
-                equippable.dapperness = saved_attributes.dapperness
+            if shadowlevel ~= nil and saved_attributes.shadowlevel ~= nil then
+                shadowlevel:SetDefaultLevel(saved_attributes.shadowlevel)
             end
+            if saved_attributes.equippable ~= nil then
+                RestoreEquippable(inst, saved_attributes.equippable)
+            end
+            inst:RemoveTag("broken")
             saved_attributes = nil
         end
     end
 
-    inst.components.finiteuses:SetOnFinished(function()
+    finiteuses:SetOnFinished(function()
+        if loading then
+            UpdateDurability()
+            return
+        end
+        local equippable = inst.components.equippable
+        local inventoryitem = inst.components.inventoryitem
+        local equipped_owner = equippable ~= nil and equippable:IsEquipped()
+            and inventoryitem ~= nil and inventoryitem.owner or nil
         UpdateDurability()
-        local owner = inst.components.inventoryitem.owner
-        if owner ~= nil and inst.components.equippable:IsEquipped() then
-            Say(owner, options.language, "Night Sword durability exhausted.", "暗夜剑耐久度耗尽。")
-            if not owner:HasTag("busy") then
-                owner:PushEvent("toolbroke", { tool = inst })
+        if equipped_owner ~= nil then
+            Say(equipped_owner, options.language, "Night Sword durability exhausted.", "暗夜剑耐久度耗尽。")
+            if not equipped_owner:HasTag("busy") then
+                equipped_owner:PushEvent("toolbroke", { tool = inst })
             end
         end
     end)
 
-    inst:ListenForEvent("percentusedchange", UpdateDurability)
-    -- Component OnLoad runs after prefab initialization, including old zero-use saves.
+    local onload = finiteuses.OnLoad
+    finiteuses.OnLoad = function(self, data, ...)
+        loading = true
+        local ok, err = pcall(onload, self, data, ...)
+        loading = false
+        if not ok then
+            error(err, 0)
+        end
+    end
+
+    inst:ListenForEvent("percentusedchange", function()
+        -- Breaking while equipped goes through SetOnFinished so it can read
+        -- equipped state before UnequipToInventory removes equippable.
+        if finiteuses:GetUses() > 0 or loading then
+            UpdateDurability()
+        end
+    end)
+    -- Run after Inventory:OnLoad finishes so legacy equipped zero-use saves unequip cleanly.
     inst:DoTaskInTime(0, UpdateDurability)
 
     local hauntable = inst.components.hauntable
@@ -87,8 +189,7 @@ local function ConfigureRetention(inst, options)
     end
 end
 
-local function ConfigureRepair(inst, options)
-    local finiteuses = inst.components.finiteuses
+local function ConfigureRepair(inst, finiteuses, options)
     if inst.components.repairable == nil then
         inst:AddComponent("repairable")
     end
@@ -101,10 +202,26 @@ local function ConfigureRepair(inst, options)
     repairable:SetFiniteUsesRepairable(finiteuses:GetUses() < finiteuses.total)
 
     -- Native Repair handles validation, clamping, stack consumption and callbacks.
-    -- Adapt only this sword's repair amount; nightmarefuel and other items stay vanilla.
-    local repair = finiteuses.Repair
-    finiteuses.Repair = function(self)
-        return repair(self, self.total * options.refill_rate)
+    -- Replace the repair amount only during nightmare fuel repairable:Repair calls
+    -- so direct finiteuses:Repair(val) calls preserve their explicit argument.
+    local repairing_with_fuel = false
+    local repair_uses = finiteuses.Repair
+    finiteuses.Repair = function(self, repairvalue)
+        if repairing_with_fuel then
+            repairvalue = CalcRepairAmount(self.total, self:GetUses(), options.refill_rate)
+        end
+        return repair_uses(self, repairvalue)
+    end
+
+    local repair_component = repairable.Repair
+    repairable.Repair = function(self, doer, repair_item, ...)
+        repairing_with_fuel = repair_item ~= nil and repair_item.prefab == "nightmarefuel"
+        local ok, result, reason = pcall(repair_component, self, doer, repair_item, ...)
+        repairing_with_fuel = false
+        if not ok then
+            error(result, 0)
+        end
+        return result, reason
     end
 
     repairable.onrepaired = function(item, doer)
@@ -121,6 +238,9 @@ local function ConfigureRepair(inst, options)
 end
 
 return function(inst, options)
+    if options.wont_break then
+        inst:AddTag("show_broken_ui")
+    end
     if options.refill_rate > 0 then
         -- Both peers need the short-action tag and matching sound net variable.
         inst:AddTag("repairshortaction")
@@ -151,9 +271,9 @@ return function(inst, options)
     end
 
     if options.wont_break then
-        ConfigureRetention(inst, options)
+        ConfigureRetention(inst, finiteuses, options)
     end
     if options.refill_rate > 0 then
-        ConfigureRepair(inst, options)
+        ConfigureRepair(inst, finiteuses, options)
     end
 end
