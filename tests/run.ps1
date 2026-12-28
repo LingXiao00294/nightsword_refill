@@ -7,12 +7,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $resolvedScripts = (Resolve-Path -LiteralPath $GameScripts).Path
-$resolvedInsight = if ($InsightScripts) { (Resolve-Path -LiteralPath $InsightScripts).Path } else { $null }
+$resolvedInsight = if (-not [string]::IsNullOrWhiteSpace($InsightScripts)) {
+    (Resolve-Path -LiteralPath $InsightScripts).Path
+}
 $fixturePath = $null
 $archive = [IO.Compression.ZipFile]::OpenRead($resolvedScripts)
 try {
     $fixturePath = Join-Path ([IO.Path]::GetTempPath()) ('nightsword-tests-' + [guid]::NewGuid())
-    New-Item -ItemType Directory -Path $fixturePath | Out-Null
+    [IO.Directory]::CreateDirectory($fixturePath) | Out-Null
     # Read the installed game's implementation; no game files are modified or bundled.
     foreach ($name in @('class.lua', 'util/sourcemodifierlist.lua', 'components/armor.lua',
         'components/equippable.lua', 'components/finiteuses.lua', 'components/inventory.lua',
@@ -21,10 +23,10 @@ try {
         $entry = $archive.GetEntry('scripts/' + $name)
         if ($null -eq $entry) { throw "Missing game script: $name" }
         $destination = Join-Path $fixturePath $name
-        New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
     }
-    Push-Location (Split-Path $PSScriptRoot)
+    Push-Location -LiteralPath (Split-Path -LiteralPath $PSScriptRoot)
     try {
         $testArgs = @('tests/nightsword_spec.lua', $fixturePath)
         if ($null -ne $resolvedInsight) {

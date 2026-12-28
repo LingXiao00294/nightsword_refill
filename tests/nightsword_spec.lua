@@ -3,6 +3,7 @@ local game = assert(arg[1], "Pass an extracted game scripts directory")
 package.path = "scripts/?.lua;"..game.."/?.lua;"..package.path
 require("class")
 
+-- The extracted Armor:SetCondition uses the game's math extension.
 function math.clamp(value, min_val, max_val)
     if value < min_val then return min_val end
     if value > max_val then return max_val end
@@ -12,6 +13,7 @@ end
 MATERIALS = { NIGHTMARE = "nightmare", WOOD = "wood" }
 ACTIONS = { REPAIR = {}, ATTACK = {} }
 EQUIPSLOTS = { HANDS = "hands", HEAD = "head", BODY = "body" }
+-- Inventory:ApplyDamage iterates the game's registered slots by ID.
 EquipSlot = {
     Count = function() return 3 end,
     FromID = function(id)
@@ -49,6 +51,9 @@ local NativeAttack = ExtractFunction("components/weapon.lua",
 local NativeApplyDamage = ExtractFunction("components/inventory.lua",
     "function Inventory:ApplyDamage%(damage, attacker, weapon, spdamage%)(.-)\nend",
     "function(self, damage, attacker, weapon, spdamage)")
+local NativeUnequip = ExtractFunction("components/inventory.lua",
+    "function Inventory:Unequip%(equipslot, slip, force%)(.-)\nend",
+    "function(self, equipslot, slip, force)")
 local NativeArmorBroke = ExtractFunction("prefabs/player_common.lua",
     "function fns%.ArmorBroke%(inst, data%)(.-)\nend",
     "function(inst, data)")
@@ -73,21 +78,23 @@ end
 local function EffectiveFraction(rate)
     return rate == .333 and (1 / 3) or rate
 end
-local function FormatInsightNumber(value)
-    local rounded = math.floor(value * 100 + .5) / 100
-    if rounded == 0 then return "0" end
-    local text = string.format("%.2f", rounded)
-    return (text:gsub("(%..-)0+$", "%1"):gsub("%.$", ""))
+local function CheckInsightAmount(description, amount, percent)
+    local value, rate = description:match("^nightmarefuel restores ([%d%.]+) %(([%d%.]+)%%%)$")
+    assert(value and math.abs(tonumber(value) - amount) <= .005001, description)
+    assert(rate and math.abs(tonumber(rate) - percent) <= .005001, description)
 end
 
-local function Entity()
-    local inst = { components = {}, replica = {}, tags = {}, events = {}, tasks = {}, sounds = 0, GUID = 1 }
-    inst.replica.equippable = {
+local function EquippableReplica()
+    return {
         slot = nil,
         prevent = false,
         SetEquipSlot = function(self, slot) self.slot = slot end,
         SetPreventUnequipping = function(self, prevent) self.prevent = prevent end,
     }
+end
+
+local function Entity()
+    local inst = { components = {}, replica = {}, tags = {}, events = {}, tasks = {}, sounds = 0, GUID = 1 }
     inst.replica.inventoryitem = {
         walkspeedmult = 1,
         restrictedtag = nil,
@@ -105,7 +112,10 @@ local function Entity()
     end
     function inst:GetIsWet() return false end
     function inst:GetPosition() return { x = 0, y = 0, z = 0 } end
-    function inst:Remove() self.removed = true end
+    function inst:Remove()
+        self:PushEvent("onremove")
+        self.removed = true
+    end
     function inst:IsValid() return not self.removed end
     function inst:ListenForEvent(event, fn)
         self.events[event] = self.events[event] or {}
@@ -130,6 +140,7 @@ local function Entity()
         for _, task in ipairs(tasks) do task.fn(self, unpack(task.args)) end
     end
     function inst:AddComponent(name)
+        if name == "equippable" then self.replica.equippable = EquippableReplica() end
         local cmp = require("components/"..name)(self)
         self.components[name] = cmp
         return cmp
@@ -141,6 +152,7 @@ local function Entity()
             if cmp.OnRemoveFromEntity ~= nil then
                 cmp:OnRemoveFromEntity()
             end
+            self.replica[name] = nil
         end
     end
     inst.entity = {
@@ -158,12 +170,18 @@ local function Player()
     owner.messages = {}
     owner.events_received = {}
     owner.components.talker = { Say = function(_, message) table.insert(owner.messages, message) end }
-    owner.replica.inventory = { IsOpenedBy = function(_, player) return player == ThePlayer end }
+    owner.replica.inventory = {
+        IsOpenedBy = function(_, player) return player == ThePlayer end,
+        IsHeavyLifting = function() return false end,
+    }
     local inv = {
         inst = owner,
         equipslots = {},
         items = {},
         ApplyDamage = NativeApplyDamage,
+        Unequip = NativeUnequip,
+        IsHeavyLifting = function() return false end,
+        GetOverflowContainer = function() return nil end,
     }
     function inv:GetEquippedItem(slot)
         return self.equipslots[slot]
@@ -181,28 +199,35 @@ local function Player()
             end
         end
     end
-    function inv:GiveItem(item)
-        if item == nil then return false end
+    function inv:GiveItem(item, slot, src_pos)
+        if item == nil or not item:IsValid() then return false end
+        if self.full then
+            if self.activeitem == nil then
+                item.components.inventoryitem.owner = owner
+                self.activeitem = item
+                return true
+            end
+            item.components.inventoryitem.owner = nil
+            item.dropped_at = src_pos
+            return false
+        end
         item.components.inventoryitem.owner = owner
         table.insert(self.items, item)
-        return true
-    end
-    function inv:Unequip(slot)
-        local item = self.equipslots[slot]
-        if item ~= nil then
-            self.equipslots[slot] = nil
-            if item.components.equippable ~= nil then
-                item.components.equippable:Unequip(owner)
-            end
+        if item.components.equippable ~= nil then
+            item.components.equippable:ToPocket()
         end
-        return item
+        return true
     end
     function inv:Equip(item)
         if item == nil or item.components.equippable == nil or not item:IsValid() then
             return false
         end
-        self:RemoveItem(item)
         local slot = item.components.equippable.equipslot
+        local current = self.equipslots[slot]
+        if current ~= nil and current.components.equippable:ShouldPreventUnequipping() then
+            return false
+        end
+        self:RemoveItem(item)
         local old = self:Unequip(slot)
         if old ~= nil then
             self:GiveItem(old)
@@ -310,9 +335,9 @@ end
 local function Repair(inst, fuel, doer)
     return NativeRepair({ target = inst, invobject = fuel, doer = doer })
 end
-local function HasRepairAction(inst, fuel)
+local function HasRepairAction(inst, fuel, doer)
     local actions = {}
-    CollectRepair(fuel, Entity(), inst, actions, true)
+    CollectRepair(fuel, doer or Player(), inst, actions, true)
     return actions[1] == ACTIONS.REPAIR
 end
 
@@ -485,9 +510,8 @@ Test("independent rates drive native repairs speech and Insight through mod entr
                 durability:SetPercent(0)
                 local maximum = durability.total or durability.maxcondition
                 local fraction = EffectiveFraction(item.rate)
-                Equal(InsightDescription(item.inst, Fuel(), callback).description,
-                    string.format("nightmarefuel restores %s (%s%%)",
-                        FormatInsightNumber(maximum * fraction), FormatInsightNumber(fraction * 100)))
+                CheckInsightAmount(InsightDescription(item.inst, Fuel(), callback).description,
+                    maximum * fraction, fraction * 100)
                 Equal(Repair(item.inst, Fuel(), owner), true)
                 Near(durability:GetPercent(), fraction)
                 Equal(message, item.rate == 1 and item.name.." fully repaired."
@@ -507,9 +531,8 @@ Test("missing and removed legacy rates use defaults independently", function()
             local durability = inst.components.finiteuses or inst.components.armor
             durability:SetPercent(0)
             local maximum = durability.total or durability.maxcondition
-            Equal(InsightDescription(inst, Fuel(), callback).description,
-                string.format("nightmarefuel restores %s (%s%%)",
-                    FormatInsightNumber(maximum * rates[i]), FormatInsightNumber(rates[i] * 100)))
+            CheckInsightAmount(InsightDescription(inst, Fuel(), callback).description,
+                maximum * rates[i], rates[i] * 100)
             Equal(Repair(inst, Fuel()), true)
             Near(durability:GetPercent(), rates[i])
         end
@@ -531,8 +554,7 @@ Test("Insight hints match actual repairs for both equipment types and all config
                     local amount = math.min(maximum * fraction, maximum - before)
                     local fuel = Fuel(2)
                     local description = InsightDescription(inst, fuel, callback)
-                    Equal(description.description, string.format("nightmarefuel restores %s (%s%%)",
-                        FormatInsightNumber(amount), FormatInsightNumber(amount / maximum * 100)))
+                    CheckInsightAmount(description.description, amount, amount / maximum * 100)
                     Equal(fuel.count, 2)
                     Equal(fuel.components.repairer.finiteusesrepairvalue, 50)
                     Equal(Repair(inst, fuel), true)
@@ -550,9 +572,13 @@ Test("Insight hints round combat damage percentages cleanly without scientific n
     armor.components.armor:SetCondition(525 - 19)
     Equal(InsightDescription(armor, Fuel(), callback).description, "nightmarefuel restores 19 (3.62%)")
     armor.components.armor:SetCondition(525 - 1e-7)
-    local tiny = InsightDescription(armor, Fuel(), callback).description
-    Equal(tiny, "nightmarefuel restores 0 (0%)")
-    Equal(tiny:find("e", 1, true), nil)
+    Equal(InsightDescription(armor, Fuel(), callback).description, "nightmarefuel restores 0 (0%)")
+    armor.components.armor:SetCondition(525 - 10.125)
+    Equal(InsightDescription(armor, Fuel(), callback).description, "nightmarefuel restores 10.13 (1.93%)")
+    local sword = Sword()
+    sword.components.finiteuses:SetUses(0)
+    Equal(InsightDescription(sword, Fuel(), InsightCallback(.333)).description,
+        "nightmarefuel restores 33.33 (33.33%)")
 end)
 
 Test("33.3 percent rate reaches exact 100 percent in three fuels across multipliers", function()
@@ -619,6 +645,54 @@ Test("direct finiteuses Repair preserves explicit repairvalue argument", functio
     Equal(inst.components.finiteuses:GetUses(), 25)
     Equal(Repair(inst, Fuel()), true)
     Equal(inst.components.finiteuses:GetUses(), 75)
+end)
+
+Test("fuel amounts do not replace direct bonus repairs in synchronous callbacks", function()
+    local inst = Sword()
+    local uses, repairable = inst.components.finiteuses, inst.components.repairable
+    uses:SetUses(10)
+    local applied = false
+    inst:ListenForEvent("percentusedchange", function()
+        if not applied then
+            applied = true
+            uses:Repair(3)
+        end
+    end)
+    local onrepaired = repairable.onrepaired
+    repairable.onrepaired = function(...)
+        uses:Repair(4)
+        return onrepaired(...)
+    end
+    local fuel = Fuel(2)
+    Equal(Repair(inst, fuel), true)
+    Equal(uses:GetUses(), 37)
+    Equal(fuel.count, 1)
+end)
+
+Test("nested fuel repairs restore the outer amount and clean up errors and rejection", function()
+    local inst, fuel = Sword(), Fuel(4)
+    local uses, repairable = inst.components.finiteuses, inst.components.repairable
+    uses:SetUses(1)
+    repairable.checkmaterialfn = function()
+        repairable.checkmaterialfn = nil
+        Equal(Repair(inst, fuel), true)
+        return true
+    end
+    Equal(Repair(inst, fuel), true)
+    Equal(uses:GetUses(), 41)
+    repairable.checkmaterialfn = function() return false, "denied" end
+    local ok, reason = Repair(inst, fuel)
+    Equal(ok, false)
+    Equal(reason, "denied")
+    uses:Repair(2)
+    Equal(uses:GetUses(), 43)
+    repairable.checkmaterialfn = function() error("repair failed", 0) end
+    ok, reason = pcall(Repair, inst, fuel)
+    Equal(ok, false)
+    Equal(reason, "repair failed")
+    uses:Repair(3)
+    Equal(uses:GetUses(), 46)
+    Equal(fuel.count, 2)
 end)
 
 Test("all refill rates and finite durability multipliers", function()
@@ -699,6 +773,181 @@ Test("broken night sword auto-swaps only to working spare, never broken spare", 
     active.components.finiteuses:Use(1000)
     Equal(owner.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS), fresh)
     Equal(active.components.equippable, nil)
+end)
+
+Test("later onfinished callbacks do not bypass sword breakage or repeat announcements", function()
+    local inst, owner = Sword({ language = true }), Player()
+    local calls = 0
+    inst.components.finiteuses:SetOnFinished(function() calls = calls + 1 end)
+    owner.components.inventory:Equip(inst)
+    inst.components.finiteuses:SetUses(-1)
+    inst.components.finiteuses:SetUses(0)
+    Equal(calls, 1)
+    Equal(inst.components.equippable, nil)
+    Equal(inst.components.weapon.damage, 0)
+    Equal(#owner.messages, 1)
+    Equal(#owner.events_received, 1)
+end)
+
+Test("locked equipment keeps its slot, replica and listener until repair or removal", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        local inst, owner = factory(), Player()
+        local inv, eq = owner.components.inventory, inst.components.equippable
+        local dapperness = eq.dapperness
+        local function custom_dapperness() return -15 end
+        eq:SetDappernessFn(custom_dapperness)
+        inv:Equip(inst)
+        eq:SetPreventUnequipping(true)
+        local durability = inst.components.finiteuses or inst.components.armor
+        durability:SetPercent(0)
+        inst:RunTasks()
+        Equal(inv:GetEquippedItem(eq.equipslot), inst)
+        Equal(inst.components.equippable, eq)
+        Equal(eq:IsEquipped(), true)
+        Equal(eq:GetDapperness(owner), 0)
+        Equal(inst.replica.equippable.prevent, true)
+        Equal(inv:Equip(factory()), false)
+        Equal(inst.unequip_events, 0)
+        Equal(Repair(inst, Fuel(), owner), true)
+        Equal(eq.dapperness, dapperness)
+        Equal(eq.dapperfn, custom_dapperness)
+        Equal(eq:ShouldPreventUnequipping(), true)
+        eq:SetPreventUnequipping(false)
+        Equal(inv:Equip(factory()), true)
+        Equal(inst.unequip_events, 1)
+        eq:SetPreventUnequipping(true)
+        durability:SetPercent(0)
+        Equal(inst.components.equippable, eq)
+        inst:Remove()
+        Equal(eq:ShouldPreventUnequipping(), false)
+        Equal(#inst.events.onremove, 0)
+    end
+end)
+
+Test("equipped items without an inventory or inventoryitem stay attached", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        for _, missing in ipairs({ "inventory", "inventoryitem" }) do
+            local inst, owner = factory(), Entity()
+            local eq = inst.components.equippable
+            local dapperness = eq.dapperness
+            inst.components.inventoryitem.owner = owner
+            if missing == "inventoryitem" then inst.components.inventoryitem = nil end
+            eq:Equip(owner)
+            local durability = inst.components.finiteuses or inst.components.armor
+            durability:SetPercent(0)
+            Equal(inst.components.equippable, eq)
+            Equal(eq.dapperness, 0)
+            Equal(Repair(inst, Fuel()), true)
+            Equal(eq.dapperness, dapperness)
+        end
+    end
+end)
+
+Test("unequip callbacks can remove or repair an item during breakage", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        for _, remove in ipairs({ true, false }) do
+            local inst, owner = factory(), Player()
+            local eq = inst.components.equippable
+            owner.components.inventory:Equip(inst)
+            local durability = inst.components.finiteuses or inst.components.armor
+            eq:SetOnUnequip(function()
+                if remove then inst:Remove() else durability:SetPercent(.5) end
+            end)
+            durability:SetPercent(0)
+            Equal(inst.components.equippable, eq)
+            Equal(inst:IsValid(), not remove)
+            if not remove then
+                Equal(inst:HasTag("broken"), false)
+                Equal(durability:GetPercent(), .5)
+            end
+        end
+    end
+end)
+
+Test("break and repair restore setter properties and pocket callbacks on a new replica", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        local inst, owner = factory(), Player()
+        local inv, eq = owner.components.inventory, inst.components.equippable
+        local replica = inst.replica.equippable
+        local pocketed = 0
+        eq.walkspeedmult = 1.25
+        eq.restrictedtag = "testtag"
+        eq:SetOnPocket(function() pocketed = pocketed + 1 end)
+        eq:SetPreventUnequipping(true)
+        eq:SetPreventUnequipping(false)
+        local durability = inst.components.finiteuses or inst.components.armor
+        for cycle = 1, 2 do
+            inv:Equip(inst)
+            durability:SetPercent(0)
+            Equal(pocketed, cycle)
+            Equal(inst.replica.equippable, nil)
+            Equal(inst.replica.inventoryitem.walkspeedmult, 1)
+            Equal(inst.replica.inventoryitem.restrictedtag, nil)
+            Equal(Repair(inst, Fuel(), owner), true)
+            assert(inst.replica.equippable ~= replica)
+            Equal(inst.replica.equippable.slot, eq.equipslot)
+            Equal(inst.replica.equippable.prevent, false)
+            Equal(inst.replica.inventoryitem.walkspeedmult, 1.25)
+            Equal(inst.replica.inventoryitem.restrictedtag, "testtag")
+            Equal(#inst.events.onremove, 0)
+        end
+    end
+end)
+
+Test("full inventories can hold broken equipment on cursor or drop it at the owner", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        for _, occupied in ipairs({ false, true }) do
+            local inst, owner = factory(), Player()
+            local inv, position = owner.components.inventory, { x = 3, y = 0, z = 5 }
+            function owner:GetPosition() return position end
+            inv:Equip(inst)
+            inv.full = true
+            local cursor = occupied and Fuel() or nil
+            inv.activeitem = cursor
+            local durability = inst.components.finiteuses or inst.components.armor
+            durability:SetPercent(0)
+            Equal(inv.activeitem, cursor or inst)
+            Equal(inst.dropped_at, occupied and position or nil)
+            Equal(inst.components.equippable, nil)
+            Equal(Repair(inst, Fuel(), owner), true)
+            assert(inst.components.equippable)
+        end
+    end
+end)
+
+Test("breakage disables and restores late shadow levels including custom level functions", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        local inst = factory()
+        inst:RemoveComponent("shadowlevel")
+        local shadow = inst:AddComponent("shadowlevel")
+        shadow:SetDefaultLevel(5)
+        local function custom_level() return 9 end
+        shadow:SetLevelFn(custom_level)
+        local durability = inst.components.finiteuses or inst.components.armor
+        durability:SetPercent(0)
+        Equal(shadow:GetCurrentLevel(), 0)
+        Equal(Repair(inst, Fuel()), true)
+        Equal(shadow.level, 5)
+        Equal(shadow.levelfn, custom_level)
+        Equal(shadow:GetCurrentLevel(), 9)
+    end
+end)
+
+Test("repair before the first tick cancels deferred unequip of zero durability saves", function()
+    for _, factory in ipairs({ Sword, NightArmor }) do
+        local inst, owner = factory({ language = true }), Player()
+        local durability = inst.components.finiteuses or inst.components.armor
+        durability:OnLoad({ uses = 0, condition = 0 })
+        local eq = inst.components.equippable
+        owner.components.inventory:Equip(inst)
+        Equal(Repair(inst, Fuel(), owner), true)
+        inst:RunTasks()
+        Equal(owner.components.inventory:GetEquippedItem(eq.equipslot), inst)
+        Equal(inst:HasTag("broken"), false)
+        Equal(inst.components.shadowlevel:GetCurrentLevel(), 2)
+        Equal(#owner.messages, 1)
+        Equal(inst.unequip_events, 0)
+    end
 end)
 
 Test("fractional positive durability remains usable", function()
@@ -961,6 +1210,50 @@ Test("night armor retention and refill can be disabled", function()
     Equal(HasRepairAction(no_refill, Fuel()), false)
 end)
 
+Test("armor breaking in the inventory does not announce exhaustion", function()
+    local inst, owner = NightArmor({ language = true }), Player()
+    owner.components.inventory:GiveItem(inst)
+    inst.components.armor:SetPercent(0)
+    Equal(#owner.messages, 0)
+end)
+
+Test("infinite armor chains damage hooks and respects inventory absorption and loss modifiers", function()
+    for _, retain in ipairs({ true, false }) do
+        local calls, damaged, fail = 0, 0, false
+        local inst = NightArmor({ maximum_use = 999, wont_break = retain }, function(item, options)
+            local armor = item.components.armor
+            local take_damage = armor.TakeDamage
+            armor.TakeDamage = function(self, ...)
+                calls = calls + 1
+                if fail then error("modded damage", 0) end
+                take_damage(self, ...)
+                self:SetCondition(self.condition - 1)
+                return "hook", 2
+            end
+            ConfigureArmor(item, options)
+        end)
+        local armor, owner = inst.components.armor, Player()
+        armor.conditionlossmultipliers:SetModifier("test", .5)
+        owner.components.inventory:Equip(inst)
+        inst:ListenForEvent("armordamaged", function(_, amount) damaged = damaged + amount end)
+        Near(owner.components.inventory:ApplyDamage(200), 10)
+        Equal(calls, 1)
+        Near(damaged, 95)
+        Near(inst.sanity_drain, 9.5)
+        Equal(armor.condition, 525)
+        local result, count = armor:TakeDamage(10)
+        Equal(result, "hook")
+        Equal(count, 2)
+        Equal(armor.condition, 525)
+        fail = true
+        local ok, err = pcall(armor.TakeDamage, armor, 10)
+        Equal(ok, false)
+        Equal(err, "modded damage")
+        armor:SetCondition(100)
+        Equal(armor.condition, 100)
+    end
+end)
+
 Test("infinite night armor preserves durability and on-hit sanity drain", function()
     local inst = NightArmor({ maximum_use = 999 })
     local armor = inst.components.armor
@@ -1053,4 +1346,4 @@ Test("night armor client initializes only action, broken ui tag, and sound netwo
     TheWorld.ismastersim = true
 end)
 
-print(string.format("%d tests passed (native DST components/actions, Lua %s)", passed, _VERSION))
+print(string.format("%d tests passed (native DST components/actions, %s)", passed, _VERSION))

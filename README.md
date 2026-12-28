@@ -7,7 +7,7 @@
 1. 拿起噩梦燃料，右键需要修复的暗夜剑或暗夜甲，操作与原版橙色护符（懒人护符 / Lazy Forager）相同。
 2. 使用原版“修复”动作及短动作动画；背包、装备栏和地面物品沿用原版的目标判定。
 3. 每次消耗一份噩梦燃料，默认恢复最大耐久的 20%，最多恢复到 100%。满耐久时不提供修复动作，也不会消耗燃料。
-4. 默认保留耐久耗尽的装备，并与原版破损装备保持一致：耗尽至 0% 时自动卸下回背包（背包满时掉落脚下），临时禁用穿戴并显示破损状态，同时禁用暗夜剑的伤害、理智效果与暗影等级，以及暗夜甲的护甲吸收、受击理智消耗、理智效果与暗影等级。补充耐久后自动恢复可穿戴状态及耗尽前的属性。
+4. 默认保留耐久耗尽的装备。耗尽至 0% 时，装备会自动卸下回背包，显示破损状态并暂停穿戴。背包满时按原版规则放到鼠标格或掉落脚下。破损期间，暗夜剑不再造成伤害，暗夜甲不再吸收伤害或因受击扣除理智，两者的理智效果和暗影等级也会停用。补充耐久后恢复穿戴和原有属性。
 
 本模组只修改暗夜剑和暗夜甲，不扩展到其他暗夜装备。需要服务端和所有客户端安装。
 
@@ -35,7 +35,8 @@
 - 暗夜剑保留原版 `finiteuses` 作为唯一耐久数据源，仅在通过 `repairable:Repair` 使用噩梦燃料修复时适配恢复量，直接调用 `finiteuses:Repair(val)` 时保留原参数。
 - 暗夜甲保留原版 `armor.condition` 作为耐久数据源。原版 `repairable` 不直接处理护甲耐久，因此用 `justrunonrepaired` 在原版材料校验和单份燃料消耗后调用护甲修复；满耐久时移除修复动作并拒绝消耗。
 - 保留原版 `usesdepleted` 标签和 `SetUses` 行为；不修改全局组件方法或 `TUNING`，不注册额外动作，不使用定时燃烧机制。
-- 耗尽保留时对齐原版虚空/亮茄破损装备：自动卸下至背包（满则掉落）并临时移除 `equippable`（防止继续穿戴、误触发自动换装或与其他护甲同穿时反复触发 `armorbroke`），同时保存并恢复暗夜剑的实际武器伤害与暗影等级、暗夜甲的实际吸收率、受击回调与暗影等级，并标记原版破损界面与名称前缀。旧存档中以穿戴状态保存的 0 耐久装备会在读档后安全卸下。
+- 正常卸下后临时移除 `equippable`，避免误触发自动换装或反复触发 `armorbroke`。如果装备被锁定或展示架无法卸装，则保留组件和装备槽，暂停理智效果，修复后恢复。旧存档中已穿戴的零耐久装备会等背包加载完成后再尝试卸下，期间已修复的装备会继续穿戴。
+- 破损前保存剑的实际伤害、甲的实际吸收率与受击回调，以及两者的默认暗影等级和自定义等级函数。无限耐久暗夜甲沿用已有受击逻辑和耐久损耗倍率，仅跳过战斗耐久扣除。
 - 开启中文或 English 播报时，暗夜剑和暗夜甲在穿戴状态下耗尽耐久都会触发一次耗尽台词，读档或重复设为 0 耐久不会误播报。
 - 音效按原版护符区分地面、装备及容器，并通过网络事件通知查看容器的客户端。
 - Insight 适配使用其公开的描述后处理接口，仅修正这两种装备的修复提示；噩梦燃料的原版修复值保持不变，橙色护符等其他装备不受影响。未安装 Insight 时无需额外依赖。
@@ -45,7 +46,7 @@
 
 ## 上传创意工坊
 
-上传工具的 **Update Data** 选择仓库下的 `nightsword_refill_publish/`，其中仅包含 `modinfo.lua`、`modmain.lua`、`mod.manifest` 和 `scripts/` 下的 `nightsword_refill.lua`、`nightarmor_refill.lua`、`refill_insight.lua`。源码更新后需重新同步这些文件再上传。
+上传工具的 **Update Data** 选择仓库下的 `nightsword_refill_publish/`，其中仅包含 `modinfo.lua`、`modmain.lua`、`mod.manifest` 和 `scripts/` 下的 `nightsword_refill.lua`、`nightarmor_refill.lua`、`nightsword_refill_common.lua`、`refill_insight.lua`。源码更新后需重新同步这些文件再上传。
 
 当前模组未启用自定义图标，不需要上传 `modicon.xml`。创意工坊封面在仓库根目录：`preview.jpg` 为上传版本，`preview.png` 为生成原图。勾选 **Update Preview Image** 并选择 `preview.jpg` 即可更新封面；封面由工具单独上传，不放入 `nightsword_refill_publish/`。不更换封面时取消该选项。生成提示词见 `preview.prompt.md`。
 
@@ -57,7 +58,7 @@
 .\tests\run.ps1 -GameScripts 'D:\Programs\Steam\steamapps\common\Don''t Starve Together\data\databundles\scripts.zip' -Lua 'lua'
 ```
 
-也可将 `-Lua` 指定为 Lua 5.1 可执行文件的完整路径，并按实际安装位置修改 `-GameScripts`。测试从本机游戏读取真实的 `armor`、`finiteuses`、`repairable`、`repairer`、修复动作和战斗损耗代码，临时提取后运行，不修改游戏文件，也不分发游戏源码。
+也可将 `-Lua` 指定为 Lua 5.1 可执行文件的完整路径，并按实际安装位置修改 `-GameScripts`。测试从本机游戏临时提取 `class.lua`、`util/sourcemodifierlist.lua`、`armor`、`equippable`、`finiteuses`、`inventory`、`repairable`、`repairer`、`shadowlevel`、`weapon` 组件以及 `prefabs/player_common.lua`、`actions.lua`、`componentactions.lua`，运行原版修复、卸装、战斗损耗和护甲破损逻辑。测试不修改游戏文件，也不分发游戏源码。
 
 可额外传入 `-InsightScripts 'D:\Programs\Steam\steamapps\workshop\content\322330\2189004162'`，测试会读取本机 Insight 的真实修复描述器，验证提示与实际修复量一致；不传入时仍验证适配逻辑，无需安装 Insight。
 
@@ -71,10 +72,11 @@
 
 ## English
 
-Night Sword and Night Armor can also be repaired with Nightmare Fuel using the same native repair interaction as the Lazy Forager. Each fuel restores an independently configurable percentage of each item's maximum durability: 10%, 20%, 25%, 33.3%, 50%, or 100% (both default to 20%). The 33.3% rate uses exact 1/3 so 3 Nightmare Fuel fully repair an item from 0%; 100% fully repairs the item with one fuel. Legacy refill settings apply to Night Sword; removed 30% and disabled settings fall back to 20%, and Night Armor defaults to 20%. A fully repaired Night Sword or Night Armor does not consume fuel. Optional retention keeps exhausted equipment unequipped and unwearable with native broken-item UI until it is repaired. Durability multipliers and infinite combat durability (preserving Night Armor's on-hit sanity drain) remain configurable. Character announcements are disabled by default; Chinese and English remain selectable, and repair sounds still play. With Insight, repair tooltips are rounded cleanly and reflect each item's refill setting and remaining durability. All clients require the mod.
+Night Sword and Night Armor can also be repaired with Nightmare Fuel using the same native repair interaction as the Lazy Forager. Each fuel restores an independently configurable percentage of each item's maximum durability: 10%, 20%, 25%, 33.3%, 50%, or 100% (both default to 20%). The 33.3% rate uses exact 1/3 so 3 Nightmare Fuel fully repair an item from 0%; 100% fully repairs the item with one fuel. Legacy refill settings apply to Night Sword; removed 30% and disabled settings fall back to 20%, and Night Armor defaults to 20%. A fully repaired Night Sword or Night Armor does not consume fuel. With retention enabled, exhausted equipment normally returns to the inventory and cannot be equipped until repaired. If a slot is locked or a display cannot unequip the item, the item stays attached with its effects disabled. Durability multipliers and infinite combat durability (preserving Night Armor's on-hit sanity drain) remain configurable. Character announcements are disabled by default; Chinese and English remain selectable, and repair sounds still play. With Insight, repair tooltips are rounded cleanly and reflect each item's refill setting and remaining durability. All clients require the mod.
 
 ## 版本历史
 
+- **未发布**：耗尽后自动卸装并显示破损状态，兼容锁定装备和旧存档。修复暗夜剑额外修复量被覆盖、暗夜甲重复触发破损与无限耐久跳过受击逻辑的问题，统一充能计算和 Insight 提示的舍入规则。
 - **1.4.1**：剑和甲的充能比例独立设置，均提供 10%、20%、25%、33.3%、50%、100% 六档，默认 20%；Insight 提示跟随各自配置；移除 30% 和禁用充能档位。
 - **1.4.0**：新增默认的“不播报”选项；保留中文和 English 播报，修复音效照常播放；修正 Insight 修复提示，使其反映当前配置和实际可恢复量。
 - **1.3.0**：新增暗夜甲充能，沿用原版护甲耐久、修复动作及共享配置；耗尽保留时暂时禁用护甲效果。

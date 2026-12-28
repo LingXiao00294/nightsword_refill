@@ -1,20 +1,4 @@
-local FULL_EPSILON = 1e-6
-
-local function RefillFraction(rate)
-    return rate == 0.333 and (1 / 3) or rate
-end
-
-local function CalcRepairAmount(maximum, current, rate)
-    local remaining = maximum - current
-    if remaining <= 0 then
-        return 0
-    end
-    local amount = maximum * RefillFraction(rate)
-    if amount >= remaining - maximum * FULL_EPSILON then
-        return remaining
-    end
-    return amount
-end
+local Refill = require("nightsword_refill_common")
 
 local function FormatNumber(value)
     local rounded = math.floor(value * 100 + 0.5) / 100
@@ -69,7 +53,7 @@ return function(insight, modname, options)
         if strings == nil or strings.held_repair == nil then
             return
         end
-        local amount = CalcRepairAmount(maximum, current, rate)
+        local amount = Refill.CalcRepairAmount(maximum, current, rate)
         descriptions[1] = {
             priority = 0,
             description = string.format(strings.held_repair, fuel.prefab,
